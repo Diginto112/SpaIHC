@@ -12,7 +12,7 @@ __pycache__/
 venv/
 
 # Data and model weights
-data/
+/data/
 datasets/
 weights/
 checkpoints/
