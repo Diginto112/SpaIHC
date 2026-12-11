@@ -1,0 +1,19 @@
+dataset:
+  name: bci_her2_resize512
+  task: he_to_her2_ihc_virtual_staining
+  resolution: 512
+
+paths:
+  train_he_dir: data/bci_her2/TrainValAB_512/trainA
+  train_ihc_dir: data/bci_her2/TrainValAB_512/trainB
+  val_he_dir: data/bci_her2/ValAB_512/HE
+  val_ihc_dir: data/bci_her2/ValAB_512/IHC
+
+embeddings:
+  raw_conch_train: data/bci_her2/TrainValAB_512/raw_conch_embeddings_train
+  raw_conch_val: data/bci_her2/ValAB_512/raw_conch_embeddings_val
+  staware_train: data/bci_her2/TrainValAB_512/st_embeddings_train
+  staware_val: data/bci_her2/ValAB_512/st_embeddings_val
+counts:
+  train_pairs: 3396
+  val_pairs: 500

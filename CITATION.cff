@@ -1,0 +1,8 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as follows."
+type: software
+title: "SpaIHC: Spatial Transcriptomics-Guided Histopathology Representations for Enhanced Virtual IHC Staining"
+authors:
+  - name: SpaIHC project
+version: 0.1.0
+license: Apache-2.0

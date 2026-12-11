@@ -1,0 +1,1653 @@
+#!/usr/bin/env python
+# coding=utf-8
+# Copyright 2024 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Modified for SpaIHC. Adapted from the Diffusers v0.32.1 InstructPix2Pix
+# training example at:
+# https://github.com/huggingface/diffusers/blob/v0.32.1/examples/instruct_pix2pix/train_instruct_pix2pix.py
+# SpaIHC changes add paired H&E-IHC loading, image-embedding conditioning,
+# custom checkpoint export, and project-specific training and evaluation.
+
+"""Train the Stage 2 H&E-to-IHC diffusion model."""
+
+import argparse
+import logging
+import math
+import os
+import shutil
+from pathlib import Path
+import statistics
+import random
+import gc
+import json
+
+# Use certifi's CA bundle on Windows when its certificate store is unavailable.
+if os.name == "nt":
+    try:
+        import certifi
+        import ssl
+    except ImportError:
+        pass
+    else:
+        original_create_default_context = ssl.create_default_context
+
+        def create_default_context_with_certifi(
+            purpose=ssl.Purpose.SERVER_AUTH, *, cafile=None, capath=None, cadata=None
+        ):
+            if cafile is None and capath is None and cadata is None:
+                cafile = certifi.where()
+            return original_create_default_context(
+                purpose=purpose, cafile=cafile, capath=capath, cadata=cadata
+            )
+
+        ssl.create_default_context = create_default_context_with_certifi
+
+import accelerate
+import datasets
+import numpy as np
+import PIL
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import transformers
+from accelerate import Accelerator
+from accelerate.logging import get_logger
+from accelerate.utils import ProjectConfiguration, set_seed
+from huggingface_hub import create_repo
+from packaging import version
+from torchvision import transforms
+from tqdm.auto import tqdm
+from transformers import CLIPTextModel, CLIPTokenizer, AutoImageProcessor, ViTModel
+from pytorch_fid.fid_score import calculate_activation_statistics, calculate_frechet_distance
+from pytorch_fid.inception import InceptionV3
+import diffusers
+from diffusers import AutoencoderKL, DDPMScheduler, StableDiffusionInstructPix2PixPipeline, UNet2DConditionModel, DDIMScheduler
+from diffusers.optimization import get_scheduler
+from diffusers.training_utils import EMAModel, compute_snr
+from diffusers.utils import check_min_version, deprecate, is_wandb_available
+from diffusers.utils.import_utils import is_xformers_available
+from diffusers.utils.torch_utils import is_compiled_module
+from torchvision.transforms import v2
+from skimage.metrics import structural_similarity as ssim
+import cv2
+from torchvision import transforms
+from datasets import Dataset, Features, Value
+from datasets import Image as ImageFeature
+
+if is_wandb_available():
+    import wandb
+
+# Will error if the minimal version of diffusers is not installed. Remove at your own risks.
+check_min_version("0.32.1")
+
+logger = get_logger(__name__, log_level="INFO")
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Train a SpaIHC Stage 2 virtual-IHC diffusion model.")
+    parser.add_argument(
+        "--pretrained_model_name_or_path",
+        type=str,
+        default=None,
+        required=True,
+        help="Path to pretrained model or model identifier from huggingface.co/models.",
+    )
+    parser.add_argument(
+        "--project",
+        type=str,
+        default=None,
+        required=False,
+    )
+    parser.add_argument(
+        "--name",
+        type=str,
+        default=None,
+        required=False,
+    )
+    parser.add_argument(
+        "--description",
+        type=str,
+        default=None,
+        required=False,
+    )
+    parser.add_argument(
+        "--translation_prompt",
+        type=str,
+        default="IHC",
+        help="The prompt used as text conditioning for H&E->IHC translation, will be the same for all batches",
+    )
+    parser.add_argument(
+        "--data_set_dir",
+        type=str,
+        help="The path to the dir to load pairs of H&E and IHC images from",
+    )
+    parser.add_argument(
+        "--he_generation_prompt",
+        type=str,
+        default="H&E",
+        help="The prompt used as text conditioning H&E generation, will be the same for all batches",
+    )
+    parser.add_argument(
+        "--train_batch_size", type=int, default=16, help="Batch size (per device) for the training dataloader."
+    )
+    parser.add_argument(
+        "--learning_rate",
+        type=float,
+        default=1e-4,
+        help="Initial learning rate (after the potential warmup period) to use.",
+    )
+    parser.add_argument(
+        "--validation_dir_he",
+        type=str,
+        default=None,
+        help="Path to folder containg H&E images for validation",
+    )
+    parser.add_argument(
+        "--validation_dir_ihc",
+        type=str,
+        default=None,
+        help="Path to folder containg H&E images for validation",
+    )
+    parser.add_argument(
+        "--prediction_type",
+        type=str,
+        default=None,
+        help="The prediction_type that shall be used for training. Choose between 'epsilon' or 'v_prediction' or leave `None`. If left to `None` the default prediction type of the scheduler: `noise_scheduler.config.prediction_type` is chosen.",
+    )
+    parser.add_argument(
+        "--lr_scheduler",
+        type=str,
+        default="constant",
+        help=(
+            'The scheduler type to use. Choose between ["linear", "cosine", "cosine_with_restarts", "polynomial",'
+            ' "constant", "constant_with_warmup"]'
+        ),
+    )
+    parser.add_argument(
+        "--lr_warmup_steps", type=int, default=500, help="Number of steps for the warmup in the lr scheduler."
+    )
+    parser.add_argument(
+        "--input_perturbation", type=float, default=0, help="The scale of input perturbation. Recommended 0.1."
+    )
+    parser.add_argument(
+        "--mixed_precision",
+        type=str,
+        default=None,
+        choices=["no", "fp16", "bf16"],
+        help=(
+            "Whether to use mixed precision. Choose between fp16 and bf16 (bfloat16). Bf16 requires PyTorch >="
+            " 1.10.and an Nvidia Ampere GPU.  Default to the value of accelerate config of the current system or the"
+            " flag passed with the `accelerate.launch` command. Use this argument to override the accelerate config."
+        ),
+    )
+    parser.add_argument(
+        "--snr_gamma",
+        type=float,
+        default=None,
+        help="SNR weighting gamma to be used if rebalancing the loss. Recommended value is 5.0. "
+        "More details here: https://arxiv.org/abs/2303.09556.",
+    )
+    parser.add_argument(
+        "--bias_he_ihc",
+        type=float,
+        default=0.5,
+        help="Blends between exclusive H&E generation at 0 and exclusive H&E->IHC translation at 1"
+    )
+    parser.add_argument("--noise_offset", type=float, default=0, help="The scale of noise offset.")
+    parser.add_argument(
+        "--revision",
+        type=str,
+        default=None,
+        required=False,
+        help="Revision of pretrained model identifier from huggingface.co/models.",
+    )
+    parser.add_argument(
+        "--variant",
+        type=str,
+        default=None,
+        help="Variant of the model files of the pretrained model identifier from huggingface.co/models, 'e.g.' fp16",
+    )
+    parser.add_argument(
+        "--num_validation_images",
+        type=int,
+        default=4,
+        help="Number of images that should be generated during validation with `validation_prompt`.",
+    )
+    parser.add_argument(
+        "--validation_epochs",
+        type=int,
+        default=1,
+        help=(
+            "Run fine-tuning validation every X epochs. The validation process consists of running the prompt"
+            " `args.validation_prompt` multiple times: `args.num_validation_images`."
+        ),
+    )
+    parser.add_argument(
+        "--validation_max_samples",
+        type=int,
+        default=None,
+        help=(
+            "Maximum number of validation image pairs to use. If not set, all matched pairs in "
+            "validation_dir_he and validation_dir_ihc are used."
+        ),
+    )
+    parser.add_argument(
+        "--validation_batch_size",
+        type=int,
+        default=4,
+        help="Batch size used only for validation image generation.",
+    )
+    parser.add_argument(
+        "--validation_num_inference_steps",
+        type=int,
+        default=50,
+        help="Number of denoising steps used during validation image generation.",
+    )
+    parser.add_argument(
+        "--validation_guidance_scale",
+        type=float,
+        default=1.0,
+        help="Text guidance scale used during validation image generation.",
+    )
+    parser.add_argument(
+        "--validation_image_guidance_scale",
+        type=float,
+        default=1.0,
+        help="Image guidance scale used during validation image generation.",
+    )
+    parser.add_argument(
+        "--max_train_samples",
+        type=int,
+        default=None,
+        help=(
+            "For debugging purposes or quicker training, truncate the number of training examples to this "
+            "value if set."
+        ),
+    )
+    parser.add_argument(
+        "--output_dir",
+        type=str,
+        default="instruct-pix2pix-model",
+        help="The output directory where the model predictions and checkpoints will be written.",
+    )
+    parser.add_argument(
+        "--cache_dir",
+        type=str,
+        default=None,
+        help="The directory where the downloaded models and datasets will be stored.",
+    )
+    parser.add_argument("--seed", type=int, default=None, help="A seed for reproducible training.")
+    parser.add_argument(
+        "--resolution",
+        type=int,
+        default=256,
+        help=(
+            "The resolution for input images, all the images in the train/validation dataset will be resized to this"
+            " resolution"
+        ),
+    )
+    parser.add_argument("--num_train_epochs", type=int, default=100)
+    parser.add_argument(
+        "--max_train_steps",
+        type=int,
+        default=None,
+        help="Total number of training steps to perform.  If provided, overrides num_train_epochs.",
+    )
+    parser.add_argument(
+        "--gradient_accumulation_steps",
+        type=int,
+        default=1,
+        help="Number of updates steps to accumulate before performing a backward/update pass.",
+    )
+    parser.add_argument(
+        "--gradient_checkpointing",
+        action="store_true",
+        help="Whether or not to use gradient checkpointing to save memory at the expense of slower backward pass.",
+    )
+    parser.add_argument(
+        "--scale_lr",
+        action="store_true",
+        default=False,
+        help="Scale the learning rate by the number of GPUs, gradient accumulation steps, and batch size.",
+    )
+    parser.add_argument(
+        "--conditioning_dropout_prob",
+        type=float,
+        default=None,
+        help="Conditioning dropout probability. Drops out the conditionings (image and edit prompt) used in training InstructPix2Pix. See section 3.2.1 in the paper: https://arxiv.org/abs/2211.09800.",
+    )
+    parser.add_argument(
+        "--use_8bit_adam", action="store_true", help="Whether or not to use 8-bit Adam from bitsandbytes."
+    )
+    parser.add_argument(
+        "--allow_tf32",
+        action="store_true",
+        help=(
+            "Whether or not to allow TF32 on Ampere GPUs. Can be used to speed up training. For more information, see"
+            " https://pytorch.org/docs/stable/notes/cuda.html#tensorfloat-32-tf32-on-ampere-devices"
+        ),
+    )
+    parser.add_argument("--use_ema", action="store_true", help="Whether to use EMA model.")
+    parser.add_argument(
+        "--non_ema_revision",
+        type=str,
+        default=None,
+        required=False,
+        help=(
+            "Revision of pretrained non-ema model identifier. Must be a branch, tag or git identifier of the local or"
+            " remote repository specified with --pretrained_model_name_or_path."
+        ),
+    )
+    parser.add_argument(
+        "--dataloader_num_workers",
+        type=int,
+        default=0,
+        help=(
+            "Number of subprocesses to use for data loading. 0 means that the data will be loaded in the main process."
+        ),
+    )
+    parser.add_argument("--adam_beta1", type=float, default=0.9, help="The beta1 parameter for the Adam optimizer.")
+    parser.add_argument("--adam_beta2", type=float, default=0.999, help="The beta2 parameter for the Adam optimizer.")
+    parser.add_argument("--adam_weight_decay", type=float, default=1e-2, help="Weight decay to use.")
+    parser.add_argument("--adam_epsilon", type=float, default=1e-08, help="Epsilon value for the Adam optimizer")
+    parser.add_argument("--max_grad_norm", default=1.0, type=float, help="Max gradient norm.")
+    parser.add_argument("--push_to_hub", action="store_true", help="Whether or not to push the model to the Hub.")
+    parser.add_argument("--hub_token", type=str, default=None, help="The token to use to push to the Model Hub.")
+    parser.add_argument(
+        "--hub_model_id",
+        type=str,
+        default=None,
+        help="The name of the repository to keep in sync with the local `output_dir`.",
+    )
+    parser.add_argument(
+        "--logging_dir",
+        type=str,
+        default="logs",
+        help=(
+            "[TensorBoard](https://www.tensorflow.org/tensorboard) log directory. Will default to"
+            " *output_dir/runs/**CURRENT_DATETIME_HOSTNAME***."
+        ),
+    )
+    parser.add_argument(
+        "--report_to",
+        type=str,
+        default="tensorboard",
+        help=(
+            'The integration to report the results and logs to. Supported platforms are `"tensorboard"`'
+            ' (default), `"wandb"` and `"comet_ml"`. Use `"all"` to report to all integrations.'
+        ),
+    )
+    parser.add_argument("--local_rank", type=int, default=-1, help="For distributed training: local_rank")
+    parser.add_argument(
+        "--checkpointing_steps",
+        type=int,
+        default=500,
+        help=(
+            "Save a checkpoint of the training state every X updates. These checkpoints are only suitable for resuming"
+            " training using `--resume_from_checkpoint`."
+        ),
+    )
+    parser.add_argument(
+        "--checkpoints_total_limit",
+        type=int,
+        default=None,
+        help=("Max number of checkpoints to store."),
+    )
+    parser.add_argument(
+        "--resume_from_checkpoint",
+        type=str,
+        default=None,
+        help=(
+            "Whether training should be resumed from a previous checkpoint. Use a path saved by"
+            ' `--checkpointing_steps`, or `"latest"` to automatically select the last available checkpoint.'
+        ),
+    )
+    parser.add_argument(
+        "--enable_xformers_memory_efficient_attention", action="store_true", help="Whether or not to use xformers."
+    )
+    parser.add_argument("--skip_validation", action="store_true")
+    parser.add_argument("--disable_phikon", action="store_true")
+    parser.add_argument("--translation_only", action="store_true")
+    parser.add_argument(
+        "--num_samples_to_use",
+        type=int,
+        default=4096,
+        help="Maximum number of training pairs to index from the training H&E directory. Keeps the old default of 4096.",
+    )
+    parser.add_argument(
+        "--train_he_dir",
+        type=str,
+        default=None,
+        help="Directory containing training H&E images. If not set, defaults to <data_set_dir>/TrainValAB_512/trainA.",
+    )
+    parser.add_argument(
+        "--train_ihc_dir",
+        type=str,
+        default=None,
+        help="Directory containing paired training IHC images. If not set, defaults to trainB next to trainA.",
+    )
+    parser.add_argument(
+        "--st_embedding_dir",
+        type=str,
+        default=None,
+        help="Directory containing precomputed .npy ST-aware HE embeddings matched by HE filename stem.",
+    )
+    parser.add_argument(
+        "--st_embedding_dim",
+        type=int,
+        default=None,
+        help="Dimension of each precomputed ST-aware HE embedding. If omitted, infer from the first .npy file.",
+    )
+    parser.add_argument(
+        "--st_condition_drop_prob",
+        type=float,
+        default=0.0,
+        help="Probability of zeroing the ST condition during training. Keep 0.0 for the first experiment.",
+    )
+    parser.add_argument(
+        "--shuffle_st_embedding",
+        action="store_true",
+        help="Shuffle ST embeddings within each batch as a negative-control condition.",
+    )
+
+    args = parser.parse_args()
+    env_local_rank = int(os.environ.get("LOCAL_RANK", -1))
+    if env_local_rank != -1 and env_local_rank != args.local_rank:
+        args.local_rank = env_local_rank
+
+    # default to using the same revision for the non-ema model if not specified
+    if args.non_ema_revision is None:
+        args.non_ema_revision = args.revision
+
+    return args
+
+
+
+def save_state_dict_sharded(model, out_dir, shard_size_mb=512, logger=None):
+    """Save a model state_dict in small torch shards to reduce peak CPU memory.
+
+    This low-memory format can be restored with spaihc.stage2.restore_unet.
+    rebuild a standard diffusers UNet folder after training finishes.
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shard_limit = int(shard_size_mb * 1024 * 1024)
+    shard = {}
+    shard_bytes = 0
+    shard_id = 0
+    index = {"metadata": {"format": "torch_state_dict_shards", "shard_size_mb": shard_size_mb}, "weight_map": {}}
+
+    def flush():
+        nonlocal shard, shard_bytes, shard_id
+        if not shard:
+            return
+        shard_id += 1
+        name = f"unet_state_shard_{shard_id:05d}.pt"
+        path = out_dir / name
+        torch.save(shard, path)
+        for key in shard.keys():
+            index["weight_map"][key] = name
+        if logger is not None:
+            logger.info(f"Saved UNet shard {shard_id}: {path} ({shard_bytes / 1024 / 1024:.1f} MB)")
+        shard = {}
+        shard_bytes = 0
+        gc.collect()
+
+    state_dict = model.state_dict()
+    for key, tensor in state_dict.items():
+        tensor_cpu = tensor.detach().cpu().contiguous()
+        tensor_bytes = tensor_cpu.numel() * tensor_cpu.element_size()
+        if shard and shard_bytes + tensor_bytes > shard_limit:
+            flush()
+        shard[key] = tensor_cpu
+        shard_bytes += tensor_bytes
+        del tensor_cpu
+    flush()
+
+    index["metadata"]["total_shards"] = shard_id
+    (out_dir / "unet_state_index.json").write_text(json.dumps(index, indent=2))
+    return index
+
+def main():
+    args = parse_args()
+
+    if args.report_to == "wandb" and args.hub_token is not None:
+        raise ValueError(
+            "You cannot use both --report_to=wandb and --hub_token due to a security risk of exposing your token."
+            " Please use `huggingface-cli login` to authenticate with the Hub."
+        )
+
+    if args.non_ema_revision is not None:
+        deprecate(
+            "non_ema_revision!=None",
+            "0.15.0",
+            message=(
+                "Downloading 'non_ema' weights from revision branches of the Hub is deprecated. Please make sure to"
+                " use `--variant=non_ema` instead."
+            ),
+        )
+    logging_dir = os.path.join(args.output_dir, args.logging_dir)
+    accelerator_project_config = ProjectConfiguration(project_dir=args.output_dir, logging_dir=logging_dir)
+    accelerator = Accelerator(
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
+        mixed_precision=args.mixed_precision,
+        log_with=args.report_to,
+        project_config=accelerator_project_config,
+    )
+    
+    def _list_train_he_files(root_dir, train_he_dir: str | None = None):
+        he_dir = Path(train_he_dir) if train_he_dir is not None else Path(root_dir) / "TrainValAB_512" / "trainA"
+        exts = {".jpg", ".jpeg", ".png"}
+        return sorted([p for p in he_dir.iterdir() if p.is_file() and p.suffix.lower() in exts])
+
+    def _find_paired_ihc_path(he_path, train_ihc_dir: str | None = None):
+        ihc_dir = Path(train_ihc_dir) if train_ihc_dir is not None else he_path.parent.parent / "trainB"
+        same_name = ihc_dir / he_path.name
+        if same_name.exists():
+            return same_name
+        for suffix in [".jpg", ".jpeg", ".png"]:
+            candidate = ihc_dir / f"{he_path.stem}{suffix}"
+            if candidate.exists():
+                return candidate
+        raise FileNotFoundError(f"No paired IHC image found for HE image: {he_path}")
+
+    def _find_st_embedding_path(he_path):
+        if args.st_embedding_dir is None:
+            return ""
+        emb_dir = Path(args.st_embedding_dir)
+        candidates = [
+            emb_dir / f"{he_path.stem}.npy",
+            emb_dir / f"{he_path.name}.npy",
+        ]
+        for candidate in candidates:
+            if candidate.exists():
+                return str(candidate)
+        raise FileNotFoundError(
+            f"No ST embedding found for {he_path.name}. Tried: {[str(c) for c in candidates]}"
+        )
+
+    def gen_examples(path, num_samples_to_use):
+        def fn():
+            he_files = _list_train_he_files(
+                path,
+                train_he_dir=args.train_he_dir,
+            )[:num_samples_to_use]
+            for he_path in he_files:
+                yield {
+                    "he_image": {"path": str(he_path)},
+                    "ihc_image": {"path": str(_find_paired_ihc_path(he_path, train_ihc_dir=args.train_ihc_dir))},
+                    "st_embedding_path": _find_st_embedding_path(he_path),
+                }
+
+        return fn
+
+
+    dataset = Dataset.from_generator(
+        gen_examples(args.data_set_dir, num_samples_to_use=args.num_samples_to_use),
+        features=Features(
+            he_image=ImageFeature(),
+            ihc_image=ImageFeature(),
+            st_embedding_path=Value("string"),
+        ),
+    )
+
+    if args.st_embedding_dir is not None:
+        if len(dataset) == 0:
+            raise ValueError("Training dataset is empty; cannot infer ST embedding dimension.")
+        first_embedding = np.load(dataset[0]["st_embedding_path"]).reshape(-1)
+        inferred_st_embedding_dim = int(first_embedding.shape[0])
+        if args.st_embedding_dim is None:
+            args.st_embedding_dim = inferred_st_embedding_dim
+            logger.info(f"Inferred st_embedding_dim={args.st_embedding_dim}")
+        elif args.st_embedding_dim != inferred_st_embedding_dim:
+            raise ValueError(
+                f"args.st_embedding_dim={args.st_embedding_dim} but first embedding has "
+                f"dimension {inferred_st_embedding_dim}: {dataset[0]['st_embedding_path']}"
+            )
+    
+    # Only load Phikon when it is really needed.
+    # For the baseline command with --disable_phikon --skip_validation, this avoids
+    # an unnecessary model download and removes one more possible failure point.
+    vitPhikonModel = None
+    image_processor = None
+    if not args.disable_phikon:
+        vitPhikonModel = ViTModel.from_pretrained("owkin/phikon", add_pooling_layer=False)
+        image_processor = AutoImageProcessor.from_pretrained("owkin/phikon")
+        vitPhikonModel.to(accelerator.device)
+    
+    # Logging / validation paths. Keep them as None when validation is skipped.
+    # Validation now uses the actual files in validation_dir_he / validation_dir_ihc instead of
+    # assuming fixed names like 000.jpg ... 999.jpg.
+    num_inference_steps = args.validation_num_inference_steps
+    image_guidance_scale = args.validation_image_guidance_scale
+    guidance_scale = args.validation_guidance_scale
+    inference_batch_size = args.validation_batch_size
+    dir_he = Path(args.validation_dir_he) if args.validation_dir_he is not None else None
+    dir_ihc_target = Path(args.validation_dir_ihc) if args.validation_dir_ihc is not None else None
+    dir_ihc_genereated = os.path.join(args.output_dir, "generated/ihc")
+    if not args.skip_validation:
+        os.makedirs(dir_ihc_genereated, exist_ok=True)
+
+    def _list_image_files(directory):
+        exts = {".jpg", ".jpeg", ".png"}
+        return sorted([p for p in Path(directory).iterdir() if p.is_file() and p.suffix.lower() in exts])
+
+    def _build_validation_pairs():
+        if args.skip_validation:
+            return []
+        if dir_he is None or dir_ihc_target is None:
+            return []
+        if not dir_he.exists():
+            raise FileNotFoundError(f"validation_dir_he does not exist: {dir_he}")
+        if not dir_ihc_target.exists():
+            raise FileNotFoundError(f"validation_dir_ihc does not exist: {dir_ihc_target}")
+
+        he_files = _list_image_files(dir_he)
+        ihc_files = _list_image_files(dir_ihc_target)
+        if len(he_files) == 0 or len(ihc_files) == 0:
+            raise ValueError(f"Validation folders are empty: HE={len(he_files)}, IHC={len(ihc_files)}")
+
+        # Prefer exact filename matching. This is the safest setting for paired validation.
+        pairs = []
+        missing = []
+        for he_path in he_files:
+            ihc_path = dir_ihc_target / he_path.name
+            if ihc_path.exists():
+                pairs.append((he_path, ihc_path))
+            else:
+                missing.append(he_path.name)
+
+        # If there are no matching filenames but the counts match, fall back to sorted-order pairing.
+        # This is useful when HE and IHC files have different prefixes but were exported in matched order.
+        if len(pairs) == 0 and len(he_files) == len(ihc_files):
+            logger.warning(
+                "No validation filenames match exactly. Falling back to sorted-order pairing. "
+                "Please verify that HE and IHC files are in the same order."
+            )
+            pairs = list(zip(he_files, ihc_files))
+        elif len(missing) > 0:
+            logger.warning(
+                f"Validation pairing skipped {len(missing)} HE files without same-name IHC targets. "
+                f"Examples: {missing[:5]}"
+            )
+
+        if args.validation_max_samples is not None:
+            pairs = pairs[:args.validation_max_samples]
+
+        if len(pairs) == 0:
+            raise ValueError("No paired validation images found.")
+
+        logger.info(f"Validation pairs: {len(pairs)}")
+        return pairs
+
+    validation_pairs = _build_validation_pairs()
+
+
+    def convert_to_np(image):
+        image = image.convert("RGB")
+        return np.array(image).transpose(2, 0, 1)
+        
+        
+    def compute_fid(targ_dir: str, pred_dir: str, device="cuda") -> float:
+        img_list = [f for f in os.listdir(pred_dir) if f.endswith(('png', 'jpg'))]
+        img_format = '.' + img_list[0].split('.')[-1]
+        img_list = [f.replace('.png', '').replace('.jpg', '') for f in img_list]
+        random.seed(0)
+        random.shuffle(img_list)
+        
+        # FID statistics
+        try:
+            num_avail_cpus = len(os.sched_getaffinity(0))
+        except AttributeError:
+            num_avail_cpus = os.cpu_count() or 1
+        num_workers = min(num_avail_cpus, 8)
+
+        real_paths = [os.path.join(targ_dir, f + img_format) for f in img_list]
+        fake_paths = [os.path.join(pred_dir, f + img_format) for f in img_list]
+        print(f"Total number of images: {len(real_paths)}")
+
+        dims = 2048
+        block_idx = InceptionV3.BLOCK_INDEX_BY_DIM[dims]
+        fidInceptionModel = InceptionV3([block_idx]).to(device)
+
+        m1, s1 = calculate_activation_statistics(real_paths, fidInceptionModel, batch_size=10, dims=dims,
+                                            device=device, num_workers=num_workers)
+
+        m2, s2 = calculate_activation_statistics(fake_paths, fidInceptionModel, batch_size=10, dims=dims,
+                                            device=device, num_workers=num_workers)
+
+        fid_value = calculate_frechet_distance(m1, s1, m2, s2)
+        
+        return fid_value
+
+    def _clear_generated_validation_dir():
+        os.makedirs(dir_ihc_genereated, exist_ok=True)
+        for p in Path(dir_ihc_genereated).glob("*"):
+            if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png"}:
+                p.unlink()
+
+    def _make_validation_panel(he_image, gt_image, pred_image):
+        he_image = he_image.convert("RGB").resize((args.resolution, args.resolution))
+        gt_image = gt_image.convert("RGB").resize((args.resolution, args.resolution))
+        pred_image = pred_image.convert("RGB").resize((args.resolution, args.resolution))
+        panel = PIL.Image.new("RGB", (args.resolution * 3, args.resolution), "white")
+        panel.paste(he_image, (0, 0))
+        panel.paste(gt_image, (args.resolution, 0))
+        panel.paste(pred_image, (args.resolution * 2, 0))
+        return panel
+
+    def _translate_batch(pipe, he_images):
+        # Keep validation preprocessing close to quick inference:
+        # - when --disable_phikon is used, condition with the normal text prompt "IHC"
+        # - otherwise, use Phikon hidden states as cross-attention prompt embeddings
+        he_images = [image.convert("RGB").resize((args.resolution, args.resolution)) for image in he_images]
+
+        if args.disable_phikon:
+            return pipe(
+                [args.translation_prompt] * len(he_images),
+                image=he_images,
+                num_inference_steps=num_inference_steps,
+                image_guidance_scale=image_guidance_scale,
+                guidance_scale=guidance_scale,
+            ).images
+
+        tensor_batch = torch.stack([v2.ToTensor()(image) for image in he_images])
+        inputs = image_processor(tensor_batch, return_tensors="pt", do_rescale=False).to(accelerator.device)
+        with torch.no_grad():
+            hidden_states = vitPhikonModel(**inputs).last_hidden_state.to(accelerator.device)
+
+        return pipe(
+            image=tensor_batch,
+            prompt_embeds=hidden_states,
+            num_inference_steps=num_inference_steps,
+            image_guidance_scale=image_guidance_scale,
+            guidance_scale=guidance_scale,
+        ).images
+
+    def generateImages(pipe):
+        _clear_generated_validation_dir()
+        saved = []
+        for start_idx in tqdm(range(0, len(validation_pairs), inference_batch_size), total=math.ceil(len(validation_pairs) / inference_batch_size)):
+            batch_pairs = validation_pairs[start_idx:start_idx + inference_batch_size]
+            he_images = [PIL.Image.open(he_path).convert("RGB") for he_path, _ in batch_pairs]
+            ihc_generated = _translate_batch(pipe, he_images)
+
+            for (_, ihc_path), image in zip(batch_pairs, ihc_generated):
+                # Save with the target IHC filename so metrics can pair generated and target images safely.
+                save_name = ihc_path.name
+                image.save(os.path.join(dir_ihc_genereated, save_name))
+                saved.append(save_name)
+
+        return saved
+
+    def computeMetrics():
+        ssim_scores = []
+        psnr_scores = []
+
+        for he_path, ihc_path in tqdm(validation_pairs, total=len(validation_pairs)):
+            generated_path = Path(dir_ihc_genereated) / ihc_path.name
+            if not generated_path.exists():
+                logger.warning(f"Missing generated validation image: {generated_path}")
+                continue
+
+            groundtruth = PIL.Image.open(ihc_path).convert("RGB")
+            generated = PIL.Image.open(generated_path).convert("RGB")
+            if groundtruth.size != generated.size:
+                groundtruth = groundtruth.resize(generated.size)
+
+            ihcGeneratedCV = cv2.cvtColor(np.asarray(generated), cv2.COLOR_RGB2GRAY)
+            ihcGroundTruthCV = cv2.cvtColor(np.asarray(groundtruth), cv2.COLOR_RGB2GRAY)
+
+            ssim_scores.append(ssim(ihcGroundTruthCV, ihcGeneratedCV))
+            psnr_scores.append(cv2.PSNR(ihcGroundTruthCV, ihcGeneratedCV))
+
+        if len(ssim_scores) == 0:
+            raise ValueError("No validation metrics could be computed because no generated images were found.")
+
+        try:
+            fid_ihc = compute_fid(str(dir_ihc_target), str(dir_ihc_genereated), device=accelerator.device)
+        except Exception as e:
+            logger.warning(f"FID computation failed: {e}")
+            fid_ihc = float("nan")
+
+        return statistics.mean(ssim_scores), statistics.mean(psnr_scores), fid_ihc
+
+    def log_validation(
+        pipeline,
+        args,
+        accelerator
+        ):
+        if (dir_he is None or dir_ihc_target is None):
+            logger.error("Skipping validation - args validation_dir_he or validation_dir_ihc not provided.")
+            return
+        if len(validation_pairs) == 0:
+            logger.error("Skipping validation - no validation pairs found.")
+            return
+
+        logger.info(
+            f"Running validation on {len(validation_pairs)} image pairs with prompt: {args.translation_prompt}."
+        )
+
+        if args.prediction_type == "v_prediction":
+            pipeline.scheduler = DDIMScheduler.from_pretrained(
+                args.pretrained_model_name_or_path,
+                subfolder="scheduler",
+                prediction_type="v_prediction",
+                timestep_spacing="trailing",
+                rescale_betas_zero_snr=True,
+            )
+        elif args.prediction_type == "epsilon":
+            pipeline.scheduler = DDIMScheduler.from_pretrained(args.pretrained_model_name_or_path, subfolder="scheduler")
+        else:
+            raise ValueError("args.prediction_type has to be either epsilon or v_prediction")
+
+        pipeline = pipeline.to(accelerator.device)
+        pipeline.set_progress_bar_config(disable=True)
+
+        autocast_ctx = torch.autocast(accelerator.device.type)
+        with autocast_ctx:
+            generateImages(pipeline)
+            ssim_score, psnr_score, fid_ihc = computeMetrics()
+
+            validation_panels = []
+            for he_path, ihc_path in validation_pairs[:args.num_validation_images]:
+                generated_path = Path(dir_ihc_genereated) / ihc_path.name
+                if generated_path.exists():
+                    validation_panels.append(
+                        _make_validation_panel(
+                            PIL.Image.open(he_path),
+                            PIL.Image.open(ihc_path),
+                            PIL.Image.open(generated_path),
+                        )
+                    )
+
+        for tracker in accelerator.trackers:
+            if tracker.name == "wandb":
+                tracker.log(
+                    {
+                        "validation_samples_he_gt_pred": [
+                            wandb.Image(image, caption="HE | GT IHC | Pred IHC")
+                            for image in validation_panels
+                        ],
+                        "ssim": ssim_score,
+                        "psnr": psnr_score,
+                        "fid ihc": fid_ihc,
+                    }
+                )
+
+        del pipeline
+        torch.cuda.empty_cache()
+
+
+    # Make one log on every process with the configuration for debugging.
+    logging.basicConfig(
+        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+        datefmt="%m/%d/%Y %H:%M:%S",
+        level=logging.INFO,
+    )
+    logger.info(accelerator.state, main_process_only=False)
+    if accelerator.is_local_main_process:
+        datasets.utils.logging.set_verbosity_warning()
+        transformers.utils.logging.set_verbosity_warning()
+        diffusers.utils.logging.set_verbosity_info()
+    else:
+        datasets.utils.logging.set_verbosity_error()
+        transformers.utils.logging.set_verbosity_error()
+        diffusers.utils.logging.set_verbosity_error()
+
+    # If passed along, set the training seed now.
+    if args.seed is not None:
+        set_seed(args.seed)
+
+    # Handle the repository creation
+    if accelerator.is_main_process:
+        if args.output_dir is not None:
+            os.makedirs(args.output_dir, exist_ok=True)
+
+        if args.push_to_hub:
+            repo_id = create_repo(
+                repo_id=args.hub_model_id or Path(args.output_dir).name, exist_ok=True, token=args.hub_token
+            ).repo_id
+
+    # Load scheduler, tokenizer and models.
+    if args.prediction_type == "v_prediction":
+        noise_scheduler = DDPMScheduler.from_pretrained(args.pretrained_model_name_or_path, subfolder="scheduler", prediction_type="v_prediction", timestep_spacing="trailing", rescale_betas_zero_snr=True)
+    elif args.prediction_type == "epsilon":
+        noise_scheduler = DDPMScheduler.from_pretrained(args.pretrained_model_name_or_path, subfolder="scheduler")
+    else:
+        raise ValueError("args.prediction_type has to be either epsilon or v_prediction")
+        
+    tokenizer = CLIPTokenizer.from_pretrained(
+        args.pretrained_model_name_or_path, subfolder="tokenizer", revision=args.revision
+    )
+    text_encoder = CLIPTextModel.from_pretrained(
+        args.pretrained_model_name_or_path, subfolder="text_encoder", revision=args.revision, variant=args.variant
+    )
+    vae = AutoencoderKL.from_pretrained(
+        args.pretrained_model_name_or_path, subfolder="vae", revision=args.revision, variant=args.variant
+    )
+    unet = UNet2DConditionModel.from_pretrained(
+        args.pretrained_model_name_or_path, subfolder="unet", revision=args.non_ema_revision
+    )
+
+    # InstructPix2Pix uses an additional image for conditioning. To accommodate that,
+    # it uses 8 channels (instead of 4) in the first conv layer of the UNet.
+    # If we initialize from a vanilla SD UNet, expand 4 -> 8 channels.
+    # If we initialize from an already trained SpaIHC/InstructPix2Pix baseline, keep the learned 8-channel conv.
+    if unet.conv_in.in_channels == 8:
+        logger.info("UNet already has 8 input channels; keeping existing conv_in weights.")
+        unet.register_to_config(in_channels=8)
+    elif unet.conv_in.in_channels == 4:
+        logger.info("Initializing the InstructPix2Pix UNet from a 4-channel pretrained UNet.")
+        in_channels = 8
+        out_channels = unet.conv_in.out_channels
+        unet.register_to_config(in_channels=in_channels)
+
+        with torch.no_grad():
+            new_conv_in = nn.Conv2d(
+                in_channels, out_channels, unet.conv_in.kernel_size, unet.conv_in.stride, unet.conv_in.padding
+            )
+            new_conv_in.weight.zero_()
+            new_conv_in.weight[:, :4, :, :].copy_(unet.conv_in.weight)
+            new_conv_in.bias[:len(unet.conv_in.bias)].copy_(unet.conv_in.bias)
+            unet.conv_in = new_conv_in
+    else:
+        raise ValueError(f"Unexpected UNet conv_in channels: {unet.conv_in.in_channels}. Expected 4 or 8.")
+
+    # Freeze vae and text_encoder
+    vae.requires_grad_(False)
+    text_encoder.requires_grad_(False)
+
+    st_projector = None
+    if args.st_embedding_dir is not None:
+        st_projector = nn.Sequential(
+            nn.LayerNorm(args.st_embedding_dim),
+            nn.Linear(args.st_embedding_dim, unet.config.cross_attention_dim),
+        )
+        logger.info(
+            f"Using ST-aware HE condition: embedding_dim={args.st_embedding_dim}, "
+            f"cross_attention_dim={unet.config.cross_attention_dim}"
+        )
+
+    # Create EMA for the unet.
+    if args.use_ema:
+        ema_unet = EMAModel(unet.parameters(), model_cls=UNet2DConditionModel, model_config=unet.config)
+
+    if args.enable_xformers_memory_efficient_attention:
+        if is_xformers_available():
+            import xformers
+
+            xformers_version = version.parse(xformers.__version__)
+            if xformers_version == version.parse("0.0.16"):
+                logger.warning(
+                    "xFormers 0.0.16 cannot be used for training in some GPUs. If you observe problems during training, please update xFormers to at least 0.0.17. See https://huggingface.co/docs/diffusers/main/en/optimization/xformers for more details."
+                )
+            unet.enable_xformers_memory_efficient_attention()
+        else:
+            raise ValueError("xformers is not available. Make sure it is installed correctly")
+
+    def unwrap_model(model):
+        model = accelerator.unwrap_model(model)
+        model = model._orig_mod if is_compiled_module(model) else model
+        return model
+
+    # `accelerate` 0.16.0 will have better support for customized saving
+    if version.parse(accelerate.__version__) >= version.parse("0.16.0"):
+        # create custom saving & loading hooks so that `accelerator.save_state(...)` serializes in a nice format
+        def _is_unet_model(model):
+            base_model = model.module if hasattr(model, "module") else model
+            return isinstance(base_model, UNet2DConditionModel)
+
+        def _save_st_projector(model, output_dir):
+            base_model = model.module if hasattr(model, "module") else model
+            torch.save(
+                {
+                    "state_dict": base_model.state_dict(),
+                    "st_embedding_dim": args.st_embedding_dim,
+                    "cross_attention_dim": unwrap_model(unet).config.cross_attention_dim,
+                    "st_condition_type": "single_cross_attention_token",
+                },
+                os.path.join(output_dir, "st_projector.pt"),
+            )
+
+        def save_model_hook(models, weights, output_dir):
+            if accelerator.is_main_process:
+                if args.use_ema:
+                    ema_unet.save_pretrained(os.path.join(output_dir, "unet_ema"))
+
+                for model in models:
+                    if _is_unet_model(model):
+                        model_to_save = model.module if hasattr(model, "module") else model
+                        model_to_save.save_pretrained(os.path.join(output_dir, "unet"))
+                    else:
+                        _save_st_projector(model, output_dir)
+
+                    # make sure to pop weight so that corresponding model is not saved again
+                    if weights:
+                        weights.pop()
+
+        def load_model_hook(models, input_dir):
+            if args.use_ema:
+                load_model = EMAModel.from_pretrained(os.path.join(input_dir, "unet_ema"), UNet2DConditionModel)
+                ema_unet.load_state_dict(load_model.state_dict())
+                ema_unet.to(accelerator.device)
+                del load_model
+
+            while len(models) > 0:
+                model = models.pop()
+                base_model = model.module if hasattr(model, "module") else model
+
+                if isinstance(base_model, UNet2DConditionModel):
+                    load_model = UNet2DConditionModel.from_pretrained(input_dir, subfolder="unet")
+                    base_model.register_to_config(**load_model.config)
+                    base_model.load_state_dict(load_model.state_dict())
+                    del load_model
+                else:
+                    projector_path = os.path.join(input_dir, "st_projector.pt")
+                    if not os.path.exists(projector_path):
+                        raise FileNotFoundError(f"Missing ST projector checkpoint: {projector_path}")
+                    projector_ckpt = torch.load(projector_path, map_location="cpu")
+                    base_model.load_state_dict(projector_ckpt["state_dict"])
+
+        accelerator.register_save_state_pre_hook(save_model_hook)
+        accelerator.register_load_state_pre_hook(load_model_hook)
+
+    if args.gradient_checkpointing:
+        unet.enable_gradient_checkpointing()
+
+    # Enable TF32 for faster training on Ampere GPUs,
+    # cf https://pytorch.org/docs/stable/notes/cuda.html#tensorfloat-32-tf32-on-ampere-devices
+    if args.allow_tf32:
+        torch.backends.cuda.matmul.allow_tf32 = True
+
+    if args.scale_lr:
+        args.learning_rate = (
+            args.learning_rate * args.gradient_accumulation_steps * args.train_batch_size * accelerator.num_processes
+        )
+
+    # Initialize the optimizer
+    if args.use_8bit_adam:
+        try:
+            import bitsandbytes as bnb
+        except ImportError:
+            raise ImportError(
+                "Please install bitsandbytes to use 8-bit Adam. You can do so by running `pip install bitsandbytes`"
+            )
+
+        optimizer_cls = bnb.optim.AdamW8bit
+    else:
+        optimizer_cls = torch.optim.AdamW
+
+    params_to_optimize = list(unet.parameters())
+    if st_projector is not None:
+        params_to_optimize += list(st_projector.parameters())
+
+    optimizer = optimizer_cls(
+        params_to_optimize,
+        lr=args.learning_rate,
+        betas=(args.adam_beta1, args.adam_beta2),
+        weight_decay=args.adam_weight_decay,
+        eps=args.adam_epsilon,
+    )
+
+    # Preprocessing the datasets.
+    # We need to tokenize input captions and transform the images.
+    def tokenize_captions(captions):
+        inputs = tokenizer(
+            captions, max_length=tokenizer.model_max_length, padding="max_length", truncation=True, return_tensors="pt"
+        )
+        return inputs.input_ids
+
+    # Preprocessing the datasets.
+    # For the aligned-resize512 experiment, images have already been resized to 512x512.
+    # Do not use random crop/flip/rotate here, otherwise the precomputed HE embedding
+    # will no longer correspond exactly to the image seen by the diffusion model.
+    train_transforms = transforms.Compose([])
+
+    def preprocess_images(examples):
+        he_images = np.concatenate(
+            [convert_to_np(image) for image in examples["he_image"]]
+        )
+        ihc_images = np.concatenate(
+            [convert_to_np(image) for image in examples["ihc_image"]]
+        )
+        # We need to ensure that the original and the edited images undergo the same
+        # augmentation transforms.
+        images = np.concatenate([he_images, ihc_images])
+        images = torch.tensor(images)
+        images = 2 * (images / 255) - 1
+        return train_transforms(images)
+
+    def preprocess_train(examples):
+        # Preprocess images.
+        preprocessed_images = preprocess_images(examples)
+        # Since the original and edited images were concatenated before
+        # applying the transformations, we need to separate them and reshape
+        # them accordingly.
+        he_images, ihc_images = preprocessed_images.chunk(2)
+        he_images = he_images.reshape(-1, 3, args.resolution, args.resolution)
+        ihc_images = ihc_images.reshape(-1, 3, args.resolution, args.resolution)
+
+        # Collate the preprocessed images into the `examples`.
+        examples["he_images"] = he_images
+        examples["ihc_images"] = ihc_images
+        if "st_embedding_path" in examples:
+            examples["st_embedding_path"] = examples["st_embedding_path"]
+
+        return examples
+
+    with accelerator.main_process_first():
+        if args.max_train_samples is not None:
+            dataset = dataset.shuffle(seed=args.seed).select(range(args.max_train_samples))
+        # Set the training transforms
+        train_dataset = dataset.with_transform(preprocess_train)
+        
+        # tokenize translation prompt once, which is the same for all batches
+        translation_prompt = tokenize_captions([args.translation_prompt] * args.train_batch_size)
+        translation_prompt = text_encoder(translation_prompt)[0].to(accelerator.device)
+        
+        he_prompt = tokenize_captions([args.he_generation_prompt] * args.train_batch_size)
+        he_prompt = text_encoder(he_prompt)[0].to(accelerator.device)
+        
+
+    def _load_st_embedding(path):
+        embedding = np.load(path).astype(np.float32).reshape(-1)
+        if args.st_embedding_dim is not None and embedding.shape[0] != args.st_embedding_dim:
+            raise ValueError(
+                f"ST embedding dim mismatch for {path}: got {embedding.shape[0]}, "
+                f"expected {args.st_embedding_dim}"
+            )
+        if not np.isfinite(embedding).all():
+            raise ValueError(f"ST embedding contains NaN or Inf: {path}")
+        return torch.from_numpy(embedding)
+
+    def collate_fn(examples):
+        he_pixel_values = torch.stack([example["he_images"] for example in examples])
+        he_pixel_values = he_pixel_values.to(memory_format=torch.contiguous_format).float()
+        ihc_pixel_values = torch.stack([example["ihc_images"] for example in examples])
+        ihc_pixel_values = ihc_pixel_values.to(memory_format=torch.contiguous_format).float()
+        batch = {
+            "he_pixel_values": he_pixel_values,
+            "ihc_pixel_values": ihc_pixel_values
+        }
+
+        if args.st_embedding_dir is not None:
+            st_embeddings = torch.stack([_load_st_embedding(example["st_embedding_path"]) for example in examples])
+            if args.shuffle_st_embedding and st_embeddings.shape[0] > 1:
+                st_embeddings = st_embeddings[torch.randperm(st_embeddings.shape[0])]
+            batch["st_embeddings"] = st_embeddings.float()
+
+        return batch
+
+    # DataLoaders creation:
+    train_dataloader = torch.utils.data.DataLoader(
+        train_dataset,
+        shuffle=True,
+        collate_fn=collate_fn,
+        batch_size=args.train_batch_size,
+        num_workers=args.dataloader_num_workers,
+    )
+
+    # Scheduler and math around the number of training steps.
+    # Check the PR https://github.com/huggingface/diffusers/pull/8312 for detailed explanation.
+    num_warmup_steps_for_scheduler = args.lr_warmup_steps * accelerator.num_processes
+    if args.max_train_steps is None:
+        len_train_dataloader_after_sharding = math.ceil(len(train_dataloader) / accelerator.num_processes)
+        num_update_steps_per_epoch = math.ceil(len_train_dataloader_after_sharding / args.gradient_accumulation_steps)
+        num_training_steps_for_scheduler = (
+            args.num_train_epochs * num_update_steps_per_epoch * accelerator.num_processes
+        )
+    else:
+        num_training_steps_for_scheduler = args.max_train_steps * accelerator.num_processes
+
+    lr_scheduler = get_scheduler(
+        args.lr_scheduler,
+        optimizer=optimizer,
+        num_warmup_steps=num_warmup_steps_for_scheduler,
+        num_training_steps=num_training_steps_for_scheduler,
+    )
+
+    # Prepare everything with our `accelerator`.
+    if st_projector is not None:
+        unet, st_projector, optimizer, train_dataloader, lr_scheduler = accelerator.prepare(
+            unet, st_projector, optimizer, train_dataloader, lr_scheduler
+        )
+    else:
+        unet, optimizer, train_dataloader, lr_scheduler = accelerator.prepare(
+            unet, optimizer, train_dataloader, lr_scheduler
+        )
+
+    if args.use_ema:
+        ema_unet.to(accelerator.device)
+
+    # For mixed precision training we cast the text_encoder and vae weights to half-precision
+    # as these models are only used for inference, keeping weights in full precision is not required.
+    weight_dtype = torch.float32
+    if accelerator.mixed_precision == "fp16":
+        weight_dtype = torch.float16
+    elif accelerator.mixed_precision == "bf16":
+        weight_dtype = torch.bfloat16
+
+    # Move text_encode and vae to gpu and cast to weight_dtype
+    text_encoder.to(accelerator.device, dtype=weight_dtype)
+    vae.to(accelerator.device, dtype=weight_dtype)
+
+    # We need to recalculate our total training steps as the size of the training dataloader may have changed.
+    num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
+    if args.max_train_steps is None:
+        args.max_train_steps = args.num_train_epochs * num_update_steps_per_epoch
+        if num_training_steps_for_scheduler != args.max_train_steps * accelerator.num_processes:
+            logger.warning(
+                f"The length of the 'train_dataloader' after 'accelerator.prepare' ({len(train_dataloader)}) does not match "
+                f"the expected length ({len_train_dataloader_after_sharding}) when the learning rate scheduler was created. "
+                f"This inconsistency may result in the learning rate scheduler not functioning properly."
+            )
+    # Afterwards we recalculate our number of training epochs
+    args.num_train_epochs = math.ceil(args.max_train_steps / num_update_steps_per_epoch)
+
+    # We need to initialize the trackers we use, and also store our configuration.
+    # Accelerate/TensorBoard requires a non-None project name.
+    # If --project is not provided, use a stable fallback from output_dir.
+    if accelerator.is_main_process:
+        tracker_project_name = args.project or Path(args.output_dir).name or "spaihc_stembed"
+        tracker_kwargs = {}
+        if args.report_to == "wandb":
+            tracker_kwargs = {"wandb": {"name": args.name, "notes": args.description}}
+        accelerator.init_trackers(
+            tracker_project_name,
+            config=vars(args),
+            init_kwargs=tracker_kwargs,
+        )
+
+    # Train!
+    total_batch_size = args.train_batch_size * accelerator.num_processes * args.gradient_accumulation_steps
+
+    logger.info("***** Running training *****")
+    logger.info(f"  Num examples = {len(train_dataset)}")
+    logger.info(f"  Num Epochs = {args.num_train_epochs}")
+    logger.info(f"  Instantaneous batch size per device = {args.train_batch_size}")
+    logger.info(f"  Total train batch size (w. parallel, distributed & accumulation) = {total_batch_size}")
+    logger.info(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
+    logger.info(f"  Total optimization steps = {args.max_train_steps}")
+    global_step = 0
+    first_epoch = 0
+
+    # Potentially load in the weights and states from a previous save
+    if args.resume_from_checkpoint:
+        if args.resume_from_checkpoint != "latest":
+            path = os.path.basename(args.resume_from_checkpoint)
+        else:
+            # Get the most recent checkpoint
+            dirs = os.listdir(args.output_dir)
+            dirs = [d for d in dirs if d.startswith("checkpoint")]
+            dirs = sorted(dirs, key=lambda x: int(x.split("-")[1]))
+            path = dirs[-1] if len(dirs) > 0 else None
+
+        if path is None:
+            accelerator.print(
+                f"Checkpoint '{args.resume_from_checkpoint}' does not exist. Starting a new training run."
+            )
+            args.resume_from_checkpoint = None
+        else:
+            accelerator.print(f"Resuming from checkpoint {path}")
+            accelerator.load_state(os.path.join(args.output_dir, path))
+            global_step = int(path.split("-")[1])
+
+            resume_global_step = global_step * args.gradient_accumulation_steps
+            first_epoch = global_step // num_update_steps_per_epoch
+            resume_step = resume_global_step % (num_update_steps_per_epoch * args.gradient_accumulation_steps)
+    
+    
+    # Only show the progress bar once on each machine.
+    progress_bar = tqdm(range(global_step, args.max_train_steps), disable=not accelerator.is_local_main_process)
+    progress_bar.set_description("Steps")
+
+    for epoch in range(first_epoch, args.num_train_epochs):
+        unet.train()
+        train_loss = 0.0
+        epoch_mse_losses = []
+        for step, batch in enumerate(train_dataloader):
+            # Skip steps until we reach the resumed step
+            if args.resume_from_checkpoint and epoch == first_epoch and step < resume_step:
+                if step % args.gradient_accumulation_steps == 0:
+                    progress_bar.update(1)
+                continue
+
+            with accelerator.accumulate(unet):
+                if args.translation_only:
+                    generate_he = False
+                else:
+                    generate_he = step % 2 == 0
+
+                batch_pixels = batch["he_pixel_values" if generate_he else "ihc_pixel_values"]
+                # batch_pixels[mask_he] = batch["he_pixel_values"][mask_he]
+                target_latents = vae.encode(batch_pixels.to(weight_dtype)).latent_dist.sample()
+                target_latents = target_latents * vae.config.scaling_factor
+
+                noise = torch.randn_like(target_latents)
+                noise += args.noise_offset * torch.randn(target_latents.shape[0], target_latents.shape[1], 1, 1).to(accelerator.device) # Add offset noise
+                noise += args.input_perturbation * torch.randn_like(noise) # Input perturbation
+                
+                bsz = target_latents.shape[0]
+                timesteps = torch.randint(0, noise_scheduler.config.num_train_timesteps, (bsz,), device=target_latents.device)
+                timesteps = timesteps.long()
+
+                # Add noise to the latents according to the noise magnitude at each timestep
+                # (this is the forward diffusion process)
+                noisy_latents = noise_scheduler.add_noise(target_latents, noise, timesteps)
+
+                # Get the additional image embedding for conditioning.
+                # Instead of getting a diagonal Gaussian here, we simply take the mode.
+                he_image_embeds = vae.encode(batch["he_pixel_values"].to(weight_dtype)).latent_dist.mode()
+                if generate_he:
+                    he_image_embeds = torch.zeros_like(he_image_embeds)
+                
+                # Concatenate the `original_image_embeds` with the `noisy_latents`.
+                concatenated_noisy_latents = torch.cat([noisy_latents, he_image_embeds], dim=1)
+                    
+                # Get the target for loss depending on the prediction type
+                if noise_scheduler.config.prediction_type == "epsilon":
+                    target = noise
+                elif noise_scheduler.config.prediction_type == "v_prediction":
+                    target = noise_scheduler.get_velocity(target_latents, noise, timesteps)
+                else:
+                    raise ValueError(f"Unknown prediction type {noise_scheduler.config.prediction_type}")
+
+                if generate_he:
+                    hidden_states = he_prompt[:bsz]
+                else:
+                    if args.disable_phikon:
+                        hidden_states = translation_prompt[:bsz]
+                    else:
+                        embeds_input = (batch["he_pixel_values"] + 1) / 2
+                        inputs = image_processor(
+                            embeds_input,
+                            return_tensors="pt",
+                            do_rescale=False
+                        ).to(target_latents.device)
+                        with torch.no_grad():
+                            hidden_states = vitPhikonModel(**inputs).last_hidden_state.to(target_latents.device)
+
+                if st_projector is not None:
+                    st_embeddings = batch["st_embeddings"].to(
+                        device=target_latents.device,
+                        dtype=hidden_states.dtype,
+                    )
+                    if args.st_condition_drop_prob > 0:
+                        keep_mask = (
+                            torch.rand(st_embeddings.shape[0], 1, device=st_embeddings.device)
+                            >= args.st_condition_drop_prob
+                        ).to(st_embeddings.dtype)
+                        st_embeddings = st_embeddings * keep_mask
+                    st_token = st_projector(st_embeddings).unsqueeze(1)
+                    hidden_states = torch.cat([hidden_states, st_token], dim=1)
+
+                # Predict the noise residual and compute loss
+                model_pred = unet(concatenated_noisy_latents, timesteps, hidden_states, return_dict=False)[0]
+                
+                if args.snr_gamma is None:
+                    mse_loss = F.mse_loss(model_pred.float(), target.float(), reduction="mean")
+                else:
+                    # Compute loss-weights as per Section 3.4 of https://arxiv.org/abs/2303.09556.
+                    # Since we predict the noise instead of x_0, the original formulation is slightly changed.
+                    # This is discussed in Section 4.2 of the same paper.
+                    snr = compute_snr(noise_scheduler, timesteps)
+                    mse_loss_weights = torch.stack([snr, args.snr_gamma * torch.ones_like(timesteps)], dim=1).min(
+                        dim=1
+                    )[0]
+                    if noise_scheduler.config.prediction_type == "epsilon":
+                        mse_loss_weights = mse_loss_weights / snr
+                    elif noise_scheduler.config.prediction_type == "v_prediction":
+                        mse_loss_weights = mse_loss_weights / (snr + 1)
+
+                    mse_loss = F.mse_loss(model_pred.float(), target.float(), reduction="none")
+                    mse_loss = mse_loss.mean(dim=list(range(1, len(mse_loss.shape)))) * mse_loss_weights
+                    mse_loss = mse_loss.mean()
+                    
+                epoch_mse_losses.append(mse_loss.item())
+                # Gather the losses across all processes for logging (if we use distributed training).
+                avg_loss = accelerator.gather(mse_loss.repeat(args.train_batch_size)).mean()
+                train_loss += avg_loss.item() / args.gradient_accumulation_steps
+
+                # Backpropagate
+                accelerator.backward(mse_loss)
+                if accelerator.sync_gradients:
+                    params_to_clip = list(unet.parameters())
+                    if st_projector is not None:
+                        params_to_clip += list(st_projector.parameters())
+                    accelerator.clip_grad_norm_(params_to_clip, args.max_grad_norm)
+                optimizer.step()
+                lr_scheduler.step()
+                optimizer.zero_grad()
+
+            # Checks if the accelerator has performed an optimization step behind the scenes
+            if accelerator.sync_gradients:
+                if args.use_ema:
+                    ema_unet.step(unet.parameters())
+                progress_bar.update(1)
+                global_step += 1
+                accelerator.log({"train_loss": train_loss, "lr": lr_scheduler.get_last_lr()[0]}, step=global_step)
+                train_loss = 0.0
+
+                if global_step % args.checkpointing_steps == 0:
+                    if accelerator.is_main_process:
+                        # _before_ saving state, check if this save would set us over the `checkpoints_total_limit`
+                        if args.checkpoints_total_limit is not None:
+                            checkpoints = os.listdir(args.output_dir)
+                            checkpoints = [d for d in checkpoints if d.startswith("checkpoint")]
+                            checkpoints = sorted(checkpoints, key=lambda x: int(x.split("-")[1]))
+
+                            # before we save the new checkpoint, we need to have at _most_ `checkpoints_total_limit - 1` checkpoints
+                            if len(checkpoints) >= args.checkpoints_total_limit:
+                                num_to_remove = len(checkpoints) - args.checkpoints_total_limit + 1
+                                removing_checkpoints = checkpoints[0:num_to_remove]
+
+                                logger.info(
+                                    f"{len(checkpoints)} checkpoints already exist, removing {len(removing_checkpoints)} checkpoints"
+                                )
+                                logger.info(f"removing checkpoints: {', '.join(removing_checkpoints)}")
+
+                                for removing_checkpoint in removing_checkpoints:
+                                    removing_checkpoint = os.path.join(args.output_dir, removing_checkpoint)
+                                    shutil.rmtree(removing_checkpoint)
+
+                        save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
+                        accelerator.save_state(save_path)
+                        logger.info(f"Saved state to {save_path}")
+
+            logs = {"step_loss": mse_loss.detach().item(), "lr": lr_scheduler.get_last_lr()[0]}
+            progress_bar.set_postfix(**logs)
+
+            if global_step >= args.max_train_steps:
+                break
+
+        print(f"EPOCH {epoch} finished")
+        epoch_mean_loss = statistics.mean(epoch_mse_losses)
+
+        if accelerator.is_main_process:
+            accelerator.log({"train_loss_epoch": epoch_mean_loss}, step=global_step)
+
+        # Multi-GPU validation synchronization:
+        # every rank must enter both barriers. Only the main process runs validation;
+        # the other ranks wait here, preventing distributed deadlock.
+        should_run_validation = (
+                (not args.skip_validation)
+                and (((epoch + 1) % args.validation_epochs == 0) and epoch != (args.num_train_epochs - 1))
+        )
+
+        if should_run_validation:
+            accelerator.wait_for_everyone()
+
+            if accelerator.is_main_process:
+                if args.use_ema:
+                    ema_unet.store(unet.parameters())
+                    ema_unet.copy_to(unet.parameters())
+
+                pipeline = StableDiffusionInstructPix2PixPipeline.from_pretrained(
+                    args.pretrained_model_name_or_path,
+                    unet=unwrap_model(unet),
+                    text_encoder=unwrap_model(text_encoder),
+                    vae=unwrap_model(vae),
+                    revision=args.revision,
+                    variant=args.variant,
+                    torch_dtype=weight_dtype,
+                    safety_checker=None,
+                    requires_safety_checker=False,
+                )
+
+                log_validation(
+                    pipeline,
+                    args,
+                    accelerator
+                )
+
+                if args.use_ema:
+                    ema_unet.restore(unet.parameters())
+
+                del pipeline
+                torch.cuda.empty_cache()
+
+            accelerator.wait_for_everyone()
+
+
+    print(f"Training finished")
+
+    # Final save can be memory hungry, especially after long distributed training.
+    # Release references that are only needed for training before constructing and
+    # saving the final diffusers pipeline. This avoids keeping optimizer states,
+    # dataloader buffers, and last-batch tensors alive during final serialization.
+    accelerator.wait_for_everyone()
+    if accelerator.is_main_process:
+        logger.info("Preparing final save: releasing training-only objects before saving pipeline.")
+
+    try:
+        del optimizer
+    except Exception:
+        pass
+    try:
+        del lr_scheduler
+    except Exception:
+        pass
+    try:
+        del train_dataloader
+    except Exception:
+        pass
+    try:
+        del batch
+    except Exception:
+        pass
+    try:
+        del batch_pixels
+    except Exception:
+        pass
+    try:
+        del target_latents
+    except Exception:
+        pass
+    try:
+        del noisy_latents
+    except Exception:
+        pass
+    try:
+        del concatenated_noisy_latents
+    except Exception:
+        pass
+    try:
+        del model_pred
+    except Exception:
+        pass
+    try:
+        del mse_loss
+    except Exception:
+        pass
+    try:
+        del target
+    except Exception:
+        pass
+    try:
+        del hidden_states
+    except Exception:
+        pass
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        try:
+            torch.cuda.ipc_collect()
+        except Exception:
+            pass
+    accelerator.wait_for_everyone()
+
+    # Final low-memory save. Do NOT build a full pipeline here: constructing and
+    # saving the whole pipeline can duplicate VAE/text/unet weights and may trigger
+    # SIGKILL in CPU/RAM-limited containers. Save the trained parts first in a
+    # custom sharded format, then rebuild a standard diffusers folder later with
+        # Restore the saved shards with spaihc.stage2.restore_unet if needed.
+    if accelerator.is_main_process:
+        if args.use_ema:
+            ema_unet.copy_to(unet.parameters())
+
+        os.makedirs(args.output_dir, exist_ok=True)
+        unwrapped_unet = unwrap_model(unet)
+
+        # Save metadata first so the output directory documents how to reload.
+        save_meta = {
+            "pretrained_model_name_or_path": args.pretrained_model_name_or_path,
+            "prediction_type": args.prediction_type,
+            "resolution": args.resolution,
+            "st_embedding_dim": args.st_embedding_dim,
+            "cross_attention_dim": int(unwrapped_unet.config.cross_attention_dim),
+            "st_condition_type": "single_cross_attention_token",
+            "final_save_format": "minimal_sharded_unet_plus_st_projector",
+        }
+        Path(args.output_dir, "st_training_metadata.json").write_text(json.dumps(save_meta, indent=2))
+
+        # Save ST projector before the large UNet so that at least this part is safe.
+        if st_projector is not None:
+            logger.info("Saving ST projector before UNet shards.")
+            unwrapped_st_projector = unwrap_model(st_projector)
+            torch.save(
+                {
+                    "state_dict": unwrapped_st_projector.state_dict(),
+                    "st_embedding_dim": args.st_embedding_dim,
+                    "cross_attention_dim": int(unwrapped_unet.config.cross_attention_dim),
+                    "st_condition_type": "single_cross_attention_token",
+                },
+                os.path.join(args.output_dir, "st_projector.pt"),
+            )
+            del unwrapped_st_projector
+            gc.collect()
+
+        # Save the UNet config and weights in low-memory shards.
+        unet_dir = Path(args.output_dir) / "unet"
+        unet_dir.mkdir(parents=True, exist_ok=True)
+        logger.info("Saving UNet config.")
+        unwrapped_unet.save_config(str(unet_dir))
+
+        shard_dir = Path(args.output_dir) / "unet_state_shards"
+        logger.info("Saving trained UNet state_dict in low-memory shards.")
+        save_state_dict_sharded(unwrapped_unet, shard_dir, shard_size_mb=512, logger=logger)
+        logger.info(f"Minimal final save completed at {args.output_dir}. Use spaihc.stage2.restore_unet to rebuild a standard Diffusers UNet folder.")
+
+        # Avoid validation here. ST-conditioned validation needs a custom pipeline
+        # that loads st_projector and embeddings; running the original validation
+        # would ignore the ST condition.
+
+    # Ensure all non-main ranks wait until final save / final validation is done.
+    accelerator.wait_for_everyone()
+    accelerator.end_training()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,59 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.ipynb_checkpoints/
+
+# Environments
+.conda/
+.env
+.venv/
+venv/
+
+# Data and model weights
+data/
+datasets/
+weights/
+checkpoints/
+*.ckpt
+*.pth
+*.pt
+*.safetensors
+*.bin
+*.npy
+*.npz
+*.h5
+*.h5ad
+*.tif
+*.tiff
+*.svs
+*.ndpi
+
+# Training outputs
+outputs/
+training/outputs/
+runs/
+wandb/
+logs/
+*.log
+audit/
+scripts/audit/
+*.bak*
+val_full500/
+val_quick64/
+pred/
+panels/
+
+# Large archives
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+
+# OS/editor
+.DS_Store
+.vscode/
+.idea/
+.pytest_cache/
+.ruff_cache/

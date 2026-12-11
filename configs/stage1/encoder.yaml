@@ -1,0 +1,83 @@
+encoder: conch
+model: panST
+seed: 42
+workers: 8
+batch_size: 64
+img_size: 224
+filter_dict:
+  st_technology:
+  - Visium
+  - Visium HD
+  species:
+  - Homo sapiens
+  organ:
+  - Breast
+n_train_genes: 2000
+gene_criterion: hvg
+spot_context: true
+gene_norm: log_norm
+forced_genes:
+- ERBB2
+- ESR1
+- PGR
+- MKI67
+- EPCAM
+- CDH1
+- KRT8
+- KRT18
+- KRT19
+- VIM
+- COL1A1
+- COL1A2
+- ACTA2
+- PTPRC
+- CD3D
+- CD3E
+- MS4A1
+- CD68
+- PECAM1
+plot_genes:
+- ERBB2
+- ESR1
+- PGR
+- MKI67
+omics_epochs: 40
+gene_model: vae
+gene_loss: barlow_std_mse
+kl_loss: false
+mask_ratio: 0.0
+vae_dropout: 0.0
+vae_norm_flow: true
+hidden_dims:
+- 1024
+- 512
+out_dim: 512
+projection_head: none
+dec_batch_norm: false
+dec_dropout: 0.0
+warmup_lr: 0.0005
+gene_lr: 0.0001
+weight_decay: 0.2
+alignment_epochs: 80
+contrast_method: clip
+temperature: 0.05
+trainable_temperature: false
+l2_norm: true
+lambda_contrast: 1.0
+lambda_recon_img: 1.0
+lambda_recon_gene: 0.0
+lambda_da: 0.0
+img_lr: 0.0001
+use_lora: true
+partial_blocks: 1
+use_adapter: false
+adapter_bottleneck: 256
+partial_tune: true
+lora:
+  r: 8
+  lora_alpha: 8
+  lora_dropout: 0.15
+  use_rslora: false
+wandb: false
+grad_accum: 1
+organ_token: false

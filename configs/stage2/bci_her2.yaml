@@ -1,0 +1,41 @@
+experiment:
+  name: bci_her2_resize512_noaug
+  resolution: 512
+  prompt: IHC
+  prediction_type: epsilon
+  num_train_epochs: 100
+  per_device_train_batch_size: 4
+  global_batch_size: 16
+  num_processes: 4
+  learning_rate: 1.0e-4
+  lr_scheduler: cosine
+  lr_warmup_steps: 1000
+  mixed_precision: bf16
+  num_inference_steps: 50
+  guidance_scale: 1.0
+  image_guidance_scale: 1.0
+  seed: 0
+
+methods:
+  baseline:
+    condition: none
+    run_name: bci_her2_baseline_resize512_noaug_epsilon_512_bs16_ep100
+
+  raw_conch:
+    condition: raw_conch
+    embedding_train: data/bci_her2/TrainValAB_512/raw_conch_embeddings_train
+    embedding_val: data/bci_her2/ValAB_512/raw_conch_embeddings_val
+    run_name: bci_her2_rawconch_resize512_noaug_epsilon_512_bs16_ep100
+
+  staware_ours:
+    condition: staware_ours
+    embedding_train: data/bci_her2/TrainValAB_512/st_embeddings_train
+    embedding_val: data/bci_her2/ValAB_512/st_embeddings_val
+    run_name: bci_her2_staware_resize512_noaug_epsilon_512_bs16_ep100
+
+  shuffled_staware:
+    condition: staware_ours_shuffled
+    embedding_train: data/bci_her2/TrainValAB_512/st_embeddings_train
+    embedding_val: data/bci_her2/ValAB_512/st_embeddings_val
+    shuffle_st_embedding: true
+    run_name: bci_her2_shuffled_staware_resize512_noaug_epsilon_512_bs16_ep100
